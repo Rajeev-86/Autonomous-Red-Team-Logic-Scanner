@@ -18,7 +18,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 from typing import Optional
+from urllib.parse import urlsplit
 
 # Common labels for first-load overlay dismiss buttons (onboarding dialogs,
 # cookie banners, newsletter popups). A full-page modal backdrop can block
@@ -26,7 +28,11 @@ from typing import Optional
 # deterministically rather than left entirely to LLM judgement.
 _OVERLAY_DISMISS_KEYWORDS = (
     "dismiss", "close", "got it", "accept", "i agree", "continue",
-    "skip", "no thanks", "ok",
+    "skip", "no thanks", "ok", "me want it",
+)
+_OVERLAY_DISMISS_RE = re.compile(
+    r"\b(" + "|".join(re.escape(k) for k in _OVERLAY_DISMISS_KEYWORDS) + r")\b",
+    re.IGNORECASE,
 )
 
 # After filling in several fields on a page, prioritize finding a button
@@ -93,8 +99,9 @@ Respond with ONLY a JSON object:
   "url":       "<URL to navigate to, if action is navigate>",
   "reasoning": "<one-sentence justification>"
 }}
-Return {{"action": "done"}} when you've covered the available functionality
-or reached the step limit.
+Return {{"action": "done"}} ONLY after thoroughly exploring key user flows
+(browsing products, adding an item to the basket, registration, login, feedback)
+or when reaching the step limit.
 """
 
 
@@ -141,7 +148,38 @@ class ExplorerAgent(BaseAgent):
         """
         logger.info("Starting exploration of %s (max %d steps)", target_url, max_steps)
 
+        # Anything the LLM clicks can legitimately navigate off-target —
+        # confirmed live: a "Login with Google" button led straight to
+        # accounts.google.com's real production sign-in flow, a system
+        # we have no authorisation to touch at all, let alone fuzz. The
+        # model's own reasoning caught that one and navigated back
+        # immediately, but that's a judgment call we shouldn't depend on
+        # — a different response could have gone further. This has to be
+        # enforced after every action, not guessed at before one, since
+        # an OAuth button is only one of many ways a click can leave the
+        # target (arbitrary external links, ads, etc.).
+        self._target_origin = urlsplit(target_url).netloc
+
         await self.browser.navigate(target_url)
+        await self.browser.wait_for_load()
+
+        # Confirmed live (diagnose_basket.py): basket actions are gated
+        # entirely client-side on having an authenticated session — the
+        # app fires GET /rest/basket/NaN on load for an anonymous user
+        # (NaN because there's no user ID to compute it from), and
+        # clicking "Add to Basket" while anonymous produces ZERO network
+        # traffic at all, not even a failed/401 attempt. Every run so
+        # far has explored entirely anonymously because nothing forces
+        # login/registration to happen early enough to matter within
+        # the step budget, despite both being nominally "interesting"
+        # elements the LLM could pick. This doesn't consume step budget
+        # (runs before the loop starts) and doesn't try to fill out the
+        # registration form itself — it only guarantees the explorer
+        # actually LANDS there early, while there's still plenty of
+        # budget left to complete it and still explore the basket
+        # afterwards. The existing field-filling + deterministic-submit
+        # machinery (already proven on other forms) handles the rest.
+        await self.browser.navigate(target_url.rstrip("/") + "/#/register")
         await self.browser.wait_for_load()
 
         for step in range(max_steps):
@@ -180,6 +218,18 @@ class ExplorerAgent(BaseAgent):
             # ── Decide next action ─────────────────────────────────────────
             elements = page_data.get("interactive_elements", [])
 
+            # A missing/empty label usually means Gemini caught the
+            # element before it was fully revealed/interactive (e.g. a
+            # search box still in its collapsed icon-only state, before
+            # its "open" toggle was clicked). Earlier this was filtered
+            # out entirely, on the theory that an unlabeled candidate
+            # can't produce a representative test — but that just made
+            # the one real, known vulnerability here (search-box XSS)
+            # untestable on every run where exploration happened to
+            # leave it collapsed, with no way to recover. Phase 4 now
+            # handles this case by clicking the element first to try to
+            # reveal it, so these are worth tracking again rather than
+            # discarding at the source.
             text_inputs = [
                 {"ref": e.get("ref"), "label": e.get("label", "")}
                 for e in elements
@@ -236,8 +286,26 @@ class ExplorerAgent(BaseAgent):
                 )
 
             if not action or action.get("action") == "done":
-                logger.info("Explorer: done signal at step %d.", step + 1)
-                break
+                if step + 1 < min(30, max_steps):
+                    fallback_candidates = [
+                        e for e in elements
+                        if e.get("priority", 0) >= 2 and e.get("ref") not in self._blacklisted_refs
+                    ]
+                    if fallback_candidates:
+                        action = {
+                            "action": "click",
+                            "ref": fallback_candidates[0].get("ref"),
+                            "reasoning": "Continuing exploration despite early done signal to ensure full coverage",
+                        }
+                    else:
+                        action = {
+                            "action": "navigate",
+                            "url": target_url,
+                            "reasoning": "Navigating back to homepage to explore additional branches",
+                        }
+                else:
+                    logger.info("Explorer: done signal at step %d.", step + 1)
+                    break
 
             logger.debug(
                 "[Step %d] action=%s ref=%s text=%s url=%s reasoning=%s",
@@ -253,6 +321,21 @@ class ExplorerAgent(BaseAgent):
 
             # Include same-URL structural changes such as SPA dialogs.
             new_url = await self.browser.get_current_url()
+
+            new_netloc = urlsplit(new_url).netloc
+            if new_netloc and new_netloc != self._target_origin:
+                logger.warning(
+                    "Action navigated off-target to %s — this scanner is "
+                    "only authorised to test %s. Not following it "
+                    "further (e.g. not exploring or interacting with a "
+                    "third-party OAuth provider or external link) — "
+                    "navigating back immediately.",
+                    new_url, target_url,
+                )
+                await self.browser.navigate(target_url)
+                await self.browser.wait_for_load()
+                new_url = await self.browser.get_current_url()
+
             new_snapshot = await self.browser.snapshot()
             new_fingerprint = hashlib.sha256(new_snapshot.encode()).hexdigest()[:16]
             target_node = ViewNode(
@@ -389,8 +472,8 @@ class ExplorerAgent(BaseAgent):
         for e in elements:
             if e.get("ref") in blacklisted:
                 continue
-            label = str(e.get("label", "")).lower()
-            if any(k in label for k in _OVERLAY_DISMISS_KEYWORDS):
+            label = str(e.get("label", ""))
+            if _OVERLAY_DISMISS_RE.search(label):
                 return e
         return None
 
@@ -574,6 +657,9 @@ class ExplorerAgent(BaseAgent):
         skip_domains = ("google-analytics", "hotjar", "cdn.", "fonts.", "sentry")
         if any(d in url for d in skip_domains):
             return False
+        # Allow endpoints with resource IDs in the URL path (e.g. /rest/basket/1)
+        if VectorStore._url_has_numeric_id(url) or VectorStore._url_has_uuid(url):
+            return True
         # Prefer mutating methods or calls with a body
         return method in {"POST", "PUT", "PATCH", "DELETE"} or bool(body)
 

@@ -153,9 +153,9 @@ def main() -> None:
     )
     parser.add_argument("--target", "-t", required=True,
                          help="Base URL of the Juice Shop instance.")
-    parser.add_argument("--report", "-r", default=None,
-                         help="Path to this tool's own scan_report.json, "
-                              "for side-by-side context (optional).")
+    parser.add_argument("--report", "-r", default="./reports/findings.json",
+                         help="Path to this tool's own findings.json or scan_report.json, "
+                              "for side-by-side context (default: ./reports/findings.json).")
     parser.add_argument("--history-file", default="./reports/challenge_history.jsonl",
                          help="Append a scored summary here each run, to "
                               "track results across repeated scans.")

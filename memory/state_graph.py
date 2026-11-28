@@ -135,12 +135,22 @@ class StateGraph:
 
     def get_api_endpoints(self) -> list[dict]:
         """
-        Return edges that carried HTTP API payloads —
-        these are the prime targets for the Mutator agent.
+        Return edges that represent a mutating UI action (click/type) —
+        an approximate proxy for "interesting" edges worth prioritising.
+
+        This used to filter for action_type in {"form_submit", "api_call"}
+        AND a non-empty edge payload. Neither condition could ever be true:
+        ExplorerAgent only ever labels edges "click", "type", or "navigate"
+        (never "form_submit"/"api_call"), and it always constructs edges
+        with payload={} — nothing in the codebase ever populates it. So
+        this always returned [], and state_graph.summary()["endpoints"]
+        always reported 0, even on a run that explored the app correctly.
+        (The actual captured API payloads live in VectorStore, keyed by
+        endpoint, not on graph edges — see total_payloads in the report.)
         """
         return [
             e for e in self.all_edges()
-            if e.get("payload") and e["action_type"] in {"form_submit", "api_call"}
+            if e.get("action_type") in {"click", "type"}
         ]
 
     def summary(self) -> dict:

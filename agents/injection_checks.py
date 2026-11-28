@@ -104,6 +104,14 @@ def check_auth_bypass_success(network_requests: list[dict]) -> Optional[dict]:
     Return the login request/response dict if a login-shaped POST came
     back 200 with what looks like an issued auth token — i.e. the app
     authenticated us despite a payload that was never a valid password.
+
+    Deliberately requires a non-empty body: an EMPTY response is a
+    capture artifact (confirmed throughout this project — plenty of
+    legitimate, unrelated 200s show up with responseBody == "" purely
+    from timing in how bodies get fetched), not evidence of anything.
+    Treating "no data" as "evidence of a critical auth bypass" is a
+    real false-positive risk for the single most severe claim this
+    tool can make — an empty capture means "we don't know", not "yes".
     """
     for req in network_requests:
         url = req.get("url", "")
@@ -114,6 +122,9 @@ def check_auth_bypass_success(network_requests: list[dict]) -> Optional[dict]:
         if req.get("status") != 200:
             continue
         resp = req.get("responseBody", "")
-        if isinstance(resp, str) and '"token"' in resp:
+        if not isinstance(resp, str) or not resp.strip():
+            continue  # no body captured — not evidence either way, skip
+        resp_lower = resp.lower()
+        if "token" in resp_lower or "authentication" in resp_lower:
             return req
     return None

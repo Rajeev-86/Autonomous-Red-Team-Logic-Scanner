@@ -315,7 +315,15 @@ class PlaywrightMCPClient:
         raw = result.content[0]
         text = getattr(raw, "text", None) or str(raw)
 
-        if getattr(result, "isError", False):
+        # The Python MCP SDK's CallToolResult exposes this as `is_error`
+        # (snake_case) — `isError` is only the JSON wire alias, never a real
+        # Python attribute. Checking `isError` here always silently returns
+        # the getattr default (False), so EVERY tool-level error — e.g. a
+        # schema-validation failure like the old ref/target mismatch below —
+        # passed straight through as if its error text were a valid result.
+        # Confirmed directly: CallToolResult.model_fields shows 'is_error',
+        # not 'isError'.
+        if getattr(result, "is_error", False):
             logger.error("MCP tool error: %s(%s) → %s", tool_name, args, text)
             raise RuntimeError(f"MCP tool '{tool_name}' returned an error: {text}")
 
